@@ -168,6 +168,70 @@ def fetch_own_streams(data: list):
     return streams, cat_by_id
 
 
+
+# ── Programme tidy-up (S/E out of the sub-title) ─────────────────────────────
+# Rakuten writes the season/episode into the START of the sub-title
+# ("S01 : E05 Name", "S1:E5 Name"). Move it to a real <episode-num>
+# (xmltv_ns + spaced "S01 E05" onscreen) and clean what is left.
+
+# Channels whose numbers are meaningless (news bulletins, music mixes, live
+# sport): S/E removed entirely, the name stays as the sub-title.
+NO_SE_CHANNELS = {
+    "gb-news", "the-reuters-60",                       # news
+    "racer-international", "top-barca-eng", "tennis-plus",
+    "nascar", "glory-kickboxing",                      # sport
+}
+NO_SE_TAGS = {"music"}                                 # every music channel
+
+_SE_RE      = re.compile(r"^\s*S(\d+)\s*:\s*E(\d+)\s*(.*)$", re.S)
+_EP_TAIL_RE = re.compile(r"[\s:\-\u2013\u2014]*\b(?:episode|ep\.?)\s*\d+\s*$", re.I)
+_EP_ONLY_RE = re.compile(r"^(?:episode|ep\.?)\s*\d+$", re.I)
+_SEASON_RE  = re.compile(r"^(.+?)\s+Season\s+(\d+)$", re.I)
+
+
+def _same(a: str, b: str) -> bool:
+    return normalize(a or "") == normalize(b or "")
+
+
+def _fix_ep(season: int, ep_txt: str) -> int:
+    """E2504 in S25 -> 4, E911 in S9 -> 11, E516 in S5 -> 16 (season glued on)."""
+    pre = str(season)
+    if len(ep_txt) > 2 and ep_txt.startswith(pre) and len(ep_txt) - len(pre) == 2:
+        return int(ep_txt[len(pre):])
+    return int(ep_txt)
+
+
+def tidy_programme(pr: dict, ch_id: str, ch_tags) -> None:
+    title = (pr.get("title") or "").strip()
+    sub   = (pr.get("subtitle") or "").strip()
+    pr["se"] = None
+    m = _SE_RE.match(sub)
+    if not m:
+        return
+    season, ep_txt, rest = int(m.group(1)), m.group(2), m.group(3).strip()
+
+    # "Episode 16" / "S37212 : E516 Deadly Women Season 05" -> show title back
+    # in <title>, real season from the "Season NN" text, episode name as sub.
+    sm = _SEASON_RE.match(rest)
+    if sm:
+        season = int(sm.group(2))
+        ep_name = "" if _EP_ONLY_RE.match(title) else title
+        title, rest = sm.group(1).strip(), ep_name
+
+    # Drop sub-titles that only repeat the show name or say "Episode N".
+    trimmed = _EP_TAIL_RE.sub("", rest).strip()
+    if not trimmed or _same(trimmed, title) or _EP_ONLY_RE.match(rest):
+        rest = ""
+
+    tags = {(t.get("name") or "").lower() for t in (ch_tags or [])}
+    ep = _fix_ep(season, ep_txt)
+    keep_se = (ch_id not in NO_SE_CHANNELS and not (tags & NO_SE_TAGS)
+               and 0 < season < 100 and ep > 0)
+
+    pr["title"]    = title
+    pr["subtitle"] = rest or None
+    pr["se"]       = (season, ep) if keep_se else None
+
 # ── XMLTV / M3U builders (unchanged) ──────────────────────────────────────────
 
 def build_xmltv(channels: list, programmes: list) -> bytes:
@@ -214,6 +278,15 @@ def build_xmltv(channels: list, programmes: list) -> bytes:
                 cat = etree.SubElement(prog, "category")
                 cat.set("lang", CFG["lang"])
                 cat.text = tag.get("name", "")
+
+        if pr.get("se"):
+            sn, en = pr["se"]
+            ns = etree.SubElement(prog, "episode-num")
+            ns.set("system", "xmltv_ns")
+            ns.text = f"{sn - 1}.{en - 1}."
+            on = etree.SubElement(prog, "episode-num")
+            on.set("system", "onscreen")
+            on.text = f"S{sn:02d} E{en:02d}"
 
     return etree.tostring(root, pretty_print=True, encoding="utf-8")
 
@@ -394,6 +467,11 @@ def main():
                 "language":    ch_language,
                 "tags":        ch_tags,
             })
+
+    for p in programme_data:
+        tidy_programme(p, p["channel_id"], p["tags"])
+    with_se = sum(1 for p in programme_data if p.get("se"))
+    print(f"\nS/E: {with_se} of {len(programme_data)} programmes carry a season/episode")
 
     # Normalise end times
     programme_data.sort(key=lambda p: (p["channel_id"], p["starts_at"]))
