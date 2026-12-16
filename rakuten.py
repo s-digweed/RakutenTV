@@ -211,11 +211,35 @@ def map_channels_streams(channels: List[Channel]) -> Dict[str, str]:
             log(f"[skip] {channel.title}: no stream url")
             continue
 
-        # drop the expiring query-string tokens, keep the base playlist
-        head, sep, _ = url.partition(".m3u8")
-        ch_stream_map[channel.id] = head + sep if sep else url
+        ch_stream_map[channel.id] = _clean_stream_url(url, channel.title)
+
+    # Two channels on one identical URL = the channel-identifying part was lost.
+    seen: Dict[str, List[str]] = {}
+    for ch_id, u in ch_stream_map.items():
+        seen.setdefault(u, []).append(ch_id)
+    for u, ids in seen.items():
+        if len(ids) > 1:
+            log(f"[warn] {len(ids)} channels share one stream URL ({', '.join(ids[:5])}...): {u[:120]}")
 
     return ch_stream_map
+
+
+# AWS MediaTailor "stitched" URLs (…cloudfront.net/v1/master/<id>/prod-rakuten-stitched/
+# master.m3u8) are SHARED by many partner channels: the query string is what tells
+# MediaTailor which channel/origin to play. Cut it and every one of them returns
+# 400 "Unable to resolve origin prefix after interpolation". So keep it there.
+_KEEP_QUERY_MARKERS = ("/v1/master/", "mediatailor", "-stitched/")
+
+
+def _clean_stream_url(url: str, title: str = "") -> str:
+    base, qsep, query = url.partition("?")
+    if qsep and any(m in base for m in _KEEP_QUERY_MARKERS):
+        names = sorted({kv.split("=", 1)[0] for kv in query.split("&") if kv})
+        log(f"[stitched] {title}: keeping query ({', '.join(names)})")
+        return url
+    # everything else: drop the expiring query-string tokens, keep the base playlist
+    head, sep, _ = url.partition(".m3u8")
+    return head + sep if sep else url
 
 
 def _pick_logo(channel: Dict) -> str:
